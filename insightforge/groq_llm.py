@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -39,7 +40,11 @@ class TokenRateLimiter:
         self.capacity = tokens_per_minute
         self.window_s = window_s
         self.entries: deque[list[float]] = deque()  # [timestamp, tokens]
+        self.blocked_until = 0.0  # set when the server says "try again in Xs"
         self.lock = asyncio.Lock()
+
+    def pause(self, seconds: float) -> None:
+        self.blocked_until = max(self.blocked_until, time.monotonic() + seconds)
 
     def _used(self, now: float) -> float:
         while self.entries and now - self.entries[0][0] > self.window_s:
@@ -55,6 +60,13 @@ class TokenRateLimiter:
         async with self.lock:  # FIFO: waiters queue behind the lock
             while True:
                 now = time.monotonic()
+                if now < self.blocked_until:
+                    pause = self.blocked_until - now + 0.05
+                    if on_wait and not announced:
+                        on_wait(pause)
+                        announced = True
+                    await asyncio.sleep(pause)
+                    continue
                 if self._used(now) + tokens <= self.capacity:
                     entry = [now, float(tokens)]
                     self.entries.append(entry)
@@ -68,6 +80,29 @@ class TokenRateLimiter:
     @staticmethod
     def settle(entry: list[float], actual_tokens: int) -> None:
         entry[1] = float(actual_tokens)
+
+
+_WAIT_RE = re.compile(r"try again in ([0-9.hms]+)", re.I)
+
+
+def retry_after_seconds(err: Exception, default: float = 15.0) -> float:
+    """Seconds to wait after a 429: `retry-after` header, else Groq's "try again in 1m2.5s" text."""
+    headers = getattr(getattr(err, "response", None), "headers", None) or {}
+    try:
+        if headers.get("retry-after"):
+            return float(headers["retry-after"])
+    except ValueError:
+        pass
+    m = _WAIT_RE.search(str(err))
+    if not m:
+        return default
+    text = m.group(1).rstrip(".")
+    if re.fullmatch(r"[\d.]+ms", text):
+        return float(text[:-2]) / 1000
+    total = 0.0
+    for value, unit in re.findall(r"([\d.]+)([hms])", text):
+        total += float(value) * {"h": 3600, "m": 60, "s": 1}[unit]
+    return total or default
 
 
 # --- format translation ----------------------------------------------------------
@@ -197,13 +232,14 @@ class GroqLLM(LLM):
         super().__init__(settings, tracer)
         self._groq = client
         self._limiters: dict[str, TokenRateLimiter] = {}
+        self._completion_avg: dict[str, float] = {}
 
     @property
     def groq(self):
         if self._groq is None:
             from groq import AsyncGroq
 
-            self._groq = AsyncGroq(max_retries=4, timeout=120.0)
+            self._groq = AsyncGroq(max_retries=2, timeout=120.0)  # 429s are handled in _send
         return self._groq
 
     def _chat_request(self, kwargs: dict) -> dict:
@@ -218,36 +254,53 @@ class GroqLLM(LLM):
             req["reasoning_format"] = "hidden"
         return req
 
+    def _expected_completion(self, model: str) -> int:
+        return int(self._completion_avg.get(model, 1200))
+
+    def _record_completion(self, model: str, tokens: int) -> None:
+        prev = self._completion_avg.get(model, 1200)
+        self._completion_avg[model] = 0.7 * prev + 0.3 * tokens
+
     async def _send(self, req: dict, agent_role: str):
         import groq
 
-        limiter = self._limiters.setdefault(req["model"], TokenRateLimiter(int(self.settings.groq_tpm * 0.95)))
-        for attempt in range(3):
-            est = estimate_tokens(req)
+        model = req["model"]
+        limiter = self._limiters.setdefault(model, TokenRateLimiter(int(self.settings.groq_tpm * 0.95)))
 
-            def announce(seconds: float) -> None:
-                if seconds >= 3 and self.tracer.on_progress:
-                    self.tracer.on_progress(f"[{agent_role}] waiting ~{seconds:.0f}s for the {req['model']} rate limit")
+        def announce(seconds: float) -> None:
+            if seconds >= 3 and self.tracer.on_progress:
+                self.tracer.on_progress(f"[{agent_role}] waiting ~{seconds:.0f}s for the {model} rate limit")
 
+        malformed = 0
+        for _ in range(8):
+            # Reserve prompt + expected output (reasoning models write long outputs).
+            est = estimate_tokens(req) + self._expected_completion(model)
             slot, waited = await limiter.acquire(est, on_wait=announce)
             if waited > 0.5:
-                self.tracer.event("rate_limit_wait", role=agent_role, model=req["model"],
-                                  waited_s=round(waited, 1), estimate=est)
+                self.tracer.event("rate_limit_wait", role=agent_role, model=model, waited_s=round(waited, 1), estimate=est)
             try:
                 resp = await self.groq.chat.completions.create(**req)
+            except groq.RateLimitError as e:
+                wait = retry_after_seconds(e)
+                if "per day" in str(e).lower() or wait > 300:
+                    raise ModelStopped(f"Groq daily limit reached for {model}; try again later or use another model") from e
+                limiter.pause(wait)
+                self.tracer.event("rate_limited", role=agent_role, model=model, retry_in_s=round(wait, 1))
+                continue
             except groq.BadRequestError as e:
-                limiter.settle(slot, estimate_tokens(req))
-                if "tool_use_failed" in str(e) and attempt < 2:
+                if "tool_use_failed" in str(e) and malformed < 2:
+                    malformed += 1
                     self.tracer.event("retry", role=agent_role, reason="tool_use_failed")
                     continue
                 raise
             except groq.APIStatusError as e:
                 if e.status_code == 413:
-                    raise ModelStopped(f"request too large for the {req['model']} rate limit") from e
+                    raise ModelStopped(f"request too large for the {model} rate limit") from e
                 raise
-            limiter.settle(slot, resp.usage.total_tokens or 0)
+            limiter.settle(slot, resp.usage.total_tokens or est)
+            self._record_completion(model, resp.usage.completion_tokens or 0)
             return resp
-        raise ModelStopped("model kept producing malformed tool calls")
+        raise ModelStopped(f"{model}: still rate limited or malformed after repeated retries")
 
     async def _create(self, role: str, kwargs: dict):
         req = self._chat_request(kwargs)

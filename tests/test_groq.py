@@ -114,3 +114,33 @@ def test_full_tool_loop_through_groq_backend(settings):
     assert b.finding.answer_value == 1738983.4
     assert requests[0]["tools"][0]["function"]["name"] == "run_sql"
     assert requests[0]["reasoning_effort"] == "high" and "fallbacks" not in requests[0]
+
+
+def test_retry_after_parsing():
+    from insightforge.groq_llm import retry_after_seconds
+
+    assert abs(retry_after_seconds(Exception("Please try again in 35.5s. Need more")) - 35.5) < 1e-6
+    assert retry_after_seconds(Exception("try again in 1m26.4s.")) == 86.4
+    assert retry_after_seconds(Exception("try again in 770ms")) == 0.77
+    assert retry_after_seconds(Exception("no hint"), default=9) == 9
+
+
+def test_rate_limited_call_waits_and_retries(settings):
+    import groq
+    import httpx
+
+    settings = Settings(provider="groq", db_path=settings.db_path, runs_dir=settings.runs_dir)
+    calls = []
+
+    async def create(**req):
+        calls.append(time.monotonic())
+        if len(calls) == 1:
+            resp = httpx.Response(429, request=httpx.Request("POST", "https://x"))
+            raise groq.RateLimitError("Rate limit reached ... Please try again in 0.3s.", response=resp, body=None)
+        return completion("ok")
+
+    llm = GroqLLM(settings, Tracer(), client=NS(chat=NS(completions=NS(create=create))))
+    out = asyncio.run(llm._send({"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": "hi"}]}, "analyst"))
+    assert out.choices[0].message.content == "ok"
+    assert calls[1] - calls[0] >= 0.3
+    assert any(e["kind"] == "rate_limited" for e in llm.tracer.events)

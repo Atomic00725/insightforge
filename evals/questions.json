@@ -39,7 +39,7 @@
    "sql": "SELECT 100.0*(SUM(oi.quantity*oi.unit_price*(1-oi.discount_rate))-SUM(oi.quantity*p.unit_cost))/SUM(oi.quantity*oi.unit_price*(1-oi.discount_rate)) FROM orders o JOIN order_items oi USING(order_id) JOIN products p USING(product_id) WHERE o.status='Delivered' AND p.category='Electronics' AND strftime('%Y',o.order_date)='2025'"},
   {"id": "q20", "kind": "number", "question": "What was the average resolution time in hours of support tickets opened in 2025 by North region customers?",
    "sql": "SELECT AVG(t.resolution_hours) FROM support_tickets t JOIN orders o USING(order_id) JOIN customers c USING(customer_id) WHERE c.region='North' AND strftime('%Y',t.opened_date)='2025'"},
-  {"id": "i01", "kind": "insight", "question": "Why did North region revenue fall in the second half of 2025 while other regions grew?",
+  {"id": "i01", "kind": "insight", "question": "Why did North region revenue in the second half of 2025 fall compared with the same period of 2024, while the other regions grew?",
    "keywords": [["shipping", "delivery"], ["delay", "days", "slow", "longer"]]},
   {"id": "i02", "kind": "insight", "question": "Is any product showing signs of a quality problem? If so, which one and since when?",
    "keywords": [["aerobuds pro"], ["return"], ["june", "jun ", "2025-06", "mid-2025"]]},
