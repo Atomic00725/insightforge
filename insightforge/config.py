@@ -50,9 +50,13 @@ GROQ_DEFAULT_MODELS = {
     "planner": "openai/gpt-oss-120b",
     "analyst": "openai/gpt-oss-120b",
     "verifier": "qwen/qwen3.8-27b",
-    "writer": "openai/gpt-oss-20b",
+    "writer": "qwen/qwen3.8-27b",
     "baseline": "openai/gpt-oss-120b",
 }
+
+# Groq's free tier allows 200k tokens/day per model, and reasoning tokens dominate
+# usage, so Groq defaults to medium effort. Raise it with INSIGHTFORGE_EFFORT_<ROLE>.
+GROQ_DEFAULT_EFFORT = {role: "medium" for role in ("planner", "analyst", "verifier", "writer", "baseline")}
 
 # Models that accept the server-side refusal fallback (`fallbacks: "default"`).
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
@@ -96,9 +100,10 @@ class Settings:
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
             raise ValueError(f"unknown provider {self.provider!r}; choose one of {PROVIDERS}")
+        groq = self.provider == "groq"
         for role in ROLES:
-            self.models.setdefault(role, GROQ_DEFAULT_MODELS[role] if self.provider == "groq" else DEFAULT_MODEL)
-            self.effort.setdefault(role, DEFAULT_EFFORT[role])
+            self.models.setdefault(role, GROQ_DEFAULT_MODELS[role] if groq else DEFAULT_MODEL)
+            self.effort.setdefault(role, GROQ_DEFAULT_EFFORT[role] if groq else DEFAULT_EFFORT[role])
 
     @classmethod
     def from_env(cls, **overrides) -> "Settings":
@@ -106,7 +111,8 @@ class Settings:
         defaults = GROQ_DEFAULT_MODELS if provider == "groq" else {r: DEFAULT_MODEL for r in ROLES}
         base_model = os.environ.get("INSIGHTFORGE_MODEL")
         models = {r: _env(f"MODEL_{r.upper()}", base_model or defaults[r]) for r in ROLES}
-        effort = {r: _env(f"EFFORT_{r.upper()}", DEFAULT_EFFORT[r]) for r in ROLES}
+        effort_defaults = GROQ_DEFAULT_EFFORT if provider == "groq" else DEFAULT_EFFORT
+        effort = {r: _env(f"EFFORT_{r.upper()}", effort_defaults[r]) for r in ROLES}
         kwargs = dict(
             provider=provider,
             db_path=Path(_env("DB", "data/shop.db")),

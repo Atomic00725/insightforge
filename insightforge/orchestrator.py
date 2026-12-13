@@ -159,6 +159,12 @@ async def analyze(question: str, settings: Settings | None = None, *, llm: LLM |
         ctx.say(f"writer unavailable ({e}); building report from findings")
         report = fallback_report(question, outcomes)
 
+    # Missing evidence is always disclosed, whatever the writer model does.
+    gaps = [f"{o.task.id} ({o.task.question[:90]}): " + ("rejected by the reviewer" if o.status == "rejected" else o.error or "no finding")
+            for o in outcomes if o.status in ("failed", "rejected")]
+    if gaps:
+        report.caveats.insert(0, "Not established, so not used in the conclusions: " + "; ".join(gaps))
+
     # 5. grounding check on everything the reader will see
     text = "\n".join([report.answer, *(f"{f.headline} {f.detail}" for f in report.key_findings)])
     grounding = check_grounding(text, _numeric_candidates(ctx, outcomes))

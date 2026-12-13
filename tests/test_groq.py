@@ -113,7 +113,7 @@ def test_full_tool_loop_through_groq_backend(settings):
     b = asyncio.run(analyze_baseline("What was net revenue in 2025?", settings, llm=llm))
     assert b.finding.answer_value == 1738983.4
     assert requests[0]["tools"][0]["function"]["name"] == "run_sql"
-    assert requests[0]["reasoning_effort"] == "high" and "fallbacks" not in requests[0]
+    assert requests[0]["reasoning_effort"] == "medium" and "fallbacks" not in requests[0]
 
 
 def test_retry_after_parsing():

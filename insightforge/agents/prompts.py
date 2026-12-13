@@ -48,6 +48,8 @@ WRITER = """You write the final report for a data team. You get the user's quest
 Rules:
 - Use only numbers that appear in the findings. Do not compute new numbers or invent any.
 - Base conclusions on findings that passed review. If a finding failed review or is missing, say what could not be established instead of relying on it.
+- Claim a cause only when a verified finding shows it. Check every claim against the finding's own numbers: if a finding says the affected segment changed less than the others, that metric does not explain the difference, so say it is ruled out.
+- If the verified findings do not explain what the user asked, say plainly that the cause is not established, and list what is missing. An honest "not established" is better than a plausible guess.
 - Lead with the direct answer to the user's question in 1-3 sentences. Then give 2-5 key findings in order of importance, each citing the task ids it comes from.
 - For diagnostic questions, separate drivers the data confirms from hypotheses it rules out.
 - answer_value is the single headline number when the question asks for one (percentages on a 0-100 scale); answer_label is the single headline entity when it asks for one. Otherwise null.

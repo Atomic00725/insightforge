@@ -119,7 +119,9 @@ def test_budget_exhaustion_degrades_gracefully(settings):
     llm = FakeLLM(settings, {"planner": [PLAN], "analyst": [], "verifier": [], "writer": []})
     result = asyncio.run(analyze("What was net revenue in 2025?", settings, llm=llm))
     assert result.outcomes[0].status == "failed" and "budget" in result.outcomes[0].error
-    assert "writer step did not run" in result.report.caveats[0]
+    caveats = result.report.caveats
+    assert caveats[0].startswith("Not established") and "T1" in caveats[0]
+    assert any("writer step did not run" in c for c in caveats)
 
 
 def test_parallel_subtasks(settings):

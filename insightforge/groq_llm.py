@@ -282,10 +282,12 @@ class GroqLLM(LLM):
                 resp = await self.groq.chat.completions.create(**req)
             except groq.RateLimitError as e:
                 wait = retry_after_seconds(e)
-                if "per day" in str(e).lower() or wait > 300:
-                    raise ModelStopped(f"Groq daily limit reached for {model}; try again later or use another model") from e
-                limiter.pause(wait)
-                self.tracer.event("rate_limited", role=agent_role, model=model, retry_in_s=round(wait, 1))
+                message = str(e)
+                self.tracer.event("rate_limited", role=agent_role, model=model, retry_in_s=round(wait, 1),
+                                  message=message[:400])
+                if re.search(r"per day|\b(TPD|RPD)\b", message):
+                    raise ModelStopped(f"Groq daily quota reached for {model}: {message[:200]}") from e
+                limiter.pause(min(wait, 120.0))
                 continue
             except groq.BadRequestError as e:
                 if "tool_use_failed" in str(e) and malformed < 2:
