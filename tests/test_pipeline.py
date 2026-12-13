@@ -154,3 +154,20 @@ def test_loop_reminds_then_gives_up(settings):
     b = asyncio.run(analyze_baseline("What was net revenue in 2025?", settings, llm=llm))
     assert b.finding is None
     assert "submit_answer" in llm.requests[1][1]["messages"][-1]["content"]
+
+
+def test_planner_repairs_cross_referencing_plan(settings):
+    from insightforge.agents.planner import run_planner
+    from insightforge.orchestrator import make_context
+
+    bad = Plan(restated_question="x", question_type="diagnostic", answer_shape="narrative", subtasks=[
+        SubTask(id="T1", question="Which products had a return rate above 20% in 2025?", rationale=""),
+        SubTask(id="T2", question="For the products found in T1, count Damaged Item tickets by month.", rationale="")])
+    good = Plan(restated_question="x", question_type="diagnostic", answer_shape="narrative", subtasks=[
+        SubTask(id="T1", question="Which products had a return rate above 20% in 2025?", rationale=""),
+        SubTask(id="T2", question="Which products had the most Damaged Item tickets per month in 2025?", rationale="")])
+    llm = FakeLLM(settings, {"planner": [bad, good]})
+    ctx = make_context(settings, None, llm=llm)
+    plan = asyncio.run(run_planner(ctx, "Is any product showing a quality problem?"))
+    assert [t.question for t in plan.subtasks] == [t.question for t in good.subtasks]
+    assert "T2" in llm.requests[1][1]["messages"][0]["content"]

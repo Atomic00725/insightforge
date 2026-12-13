@@ -8,6 +8,7 @@ Planning guidance:
 - "Why" / diagnostic questions: the first sub-question establishes the change itself (when it started and how big it is, against an earlier period and against the unaffected segments). Each other sub-question tests one mechanism. Choose mechanisms that draw on different tables of the database, not only the sales tables: causes often show up in operational data such as fulfilment, returns, support or marketing. Each mechanism sub-question should compare before vs. after the change, and the affected segment vs. the rest, so the team can confirm or rule it out.
 - Use at most {max_subtasks} sub-questions. Fewer is better when it does not lose anything.
 - Each sub-question must be self-contained: include the exact time window, the segment, and which metric definition applies, because the analyst sees only that sub-question.
+- Never refer to another sub-question or its results (no "the products found in T1"). If a sub-question needs a list, such as which products, it must find that list itself.
 - Each sub-question must be answerable from this database alone.
 - Give sub-questions ids T1, T2, ...
 
