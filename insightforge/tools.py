@@ -122,6 +122,8 @@ class Toolbox:
         })
 
     async def run(self, name: str, tool_input: dict) -> tuple[str, bool]:
+        if "_invalid_json" in tool_input:
+            return "Your tool arguments were not valid JSON. Call the tool again with valid JSON arguments.", True
         if name == self.submit_name:
             return self._submit(tool_input)
         handler = self.handlers.get(name)

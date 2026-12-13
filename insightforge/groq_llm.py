@@ -1,0 +1,271 @@
+"""Groq backend (open models such as GPT-OSS and Qwen, with a free tier).
+
+The agents speak one message format (Anthropic-style content blocks). This
+backend translates at the network boundary: requests go out as OpenAI-style
+chat completions to Groq, and responses come back as the same block objects
+the agent loop already understands. Agent code is identical for both providers.
+
+Extra work this backend does, because free-tier limits are tight (8k tokens/min per model):
+  * a client-side sliding-window rate limiter per model, so parallel agents queue
+    instead of hammering the API into 429s
+  * context fitting: old query results are elided when a conversation outgrows the budget
+  * strict JSON-schema structured outputs with one validation-repair retry
+  * retries for malformed tool calls (Groq's `tool_use_failed`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import time
+from collections import deque
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
+from pydantic import BaseModel, ValidationError
+
+from .config import Settings
+from .llm import LLM, ModelStopped
+from .tracing import Tracer
+
+
+# --- rate limiting -------------------------------------------------------------
+class TokenRateLimiter:
+    """Sliding 60s window over token usage. Reserve an estimate, then settle to actual usage."""
+
+    def __init__(self, tokens_per_minute: int, window_s: float = 60.0):
+        self.capacity = tokens_per_minute
+        self.window_s = window_s
+        self.entries: deque[list[float]] = deque()  # [timestamp, tokens]
+        self.lock = asyncio.Lock()
+
+    def _used(self, now: float) -> float:
+        while self.entries and now - self.entries[0][0] > self.window_s:
+            self.entries.popleft()
+        return sum(t for _, t in self.entries)
+
+    async def acquire(self, tokens: int) -> tuple[list[float], float]:
+        """Wait until `tokens` fit in the window. Returns (entry, seconds waited)."""
+        tokens = min(tokens, self.capacity)
+        t0 = time.monotonic()
+        async with self.lock:  # FIFO: waiters queue behind the lock
+            while True:
+                now = time.monotonic()
+                if self._used(now) + tokens <= self.capacity:
+                    entry = [now, float(tokens)]
+                    self.entries.append(entry)
+                    return entry, now - t0
+                await asyncio.sleep(self.window_s - (now - self.entries[0][0]) + 0.05)
+
+    @staticmethod
+    def settle(entry: list[float], actual_tokens: int) -> None:
+        entry[1] = float(actual_tokens)
+
+
+# --- format translation ----------------------------------------------------------
+@dataclass
+class Block:
+    """Minimal stand-in for SDK content blocks (text / tool_use)."""
+    type: str
+    text: str | None = None
+    id: str | None = None
+    name: str | None = None
+    input: dict | None = None
+
+
+def _get(block: Any, key: str) -> Any:
+    return block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+
+
+def to_openai_messages(system: Any, messages: list[dict]) -> list[dict]:
+    sys_text = system if isinstance(system, str) else "".join(b["text"] for b in system)
+    out: list[dict] = [{"role": "system", "content": sys_text}]
+    for m in messages:
+        role, content = m["role"], m["content"]
+        if isinstance(content, str):
+            out.append({"role": role, "content": content})
+        elif role == "assistant":
+            text = "\n".join(_get(b, "text") for b in content if _get(b, "type") == "text" and _get(b, "text"))
+            calls = [b for b in content if _get(b, "type") == "tool_use"]
+            msg: dict = {"role": "assistant", "content": text}
+            if calls:
+                msg["tool_calls"] = [{"id": _get(c, "id"), "type": "function",
+                                      "function": {"name": _get(c, "name"), "arguments": json.dumps(_get(c, "input"))}}
+                                     for c in calls]
+            out.append(msg)
+        else:  # user turn: tool results first, then any text
+            for b in content:
+                if _get(b, "type") == "tool_result":
+                    body = _get(b, "content")
+                    out.append({"role": "tool", "tool_call_id": _get(b, "tool_use_id"),
+                                "content": f"ERROR: {body}" if _get(b, "is_error") else body})
+            texts = [_get(b, "text") for b in content if _get(b, "type") == "text"]
+            if texts:
+                out.append({"role": "user", "content": "\n".join(texts)})
+    return out
+
+
+def to_openai_tools(tools: list[dict]) -> list[dict]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
+                                              "parameters": t["input_schema"]}} for t in tools]
+
+
+def from_openai_response(resp: Any) -> SimpleNamespace:
+    choice = resp.choices[0]
+    msg = choice.message
+    blocks: list[Block] = []
+    if msg.content:
+        blocks.append(Block(type="text", text=msg.content))
+    for tc in msg.tool_calls or []:
+        try:
+            args = json.loads(tc.function.arguments or "{}")
+            if not isinstance(args, dict):
+                raise ValueError
+        except ValueError:
+            args = {"_invalid_json": tc.function.arguments}
+        blocks.append(Block(type="tool_use", id=tc.id, name=tc.function.name, input=args))
+    stop = {"tool_calls": "tool_use", "length": "max_tokens"}.get(choice.finish_reason, "end_turn")
+    if any(b.type == "tool_use" for b in blocks):
+        stop = "tool_use"
+    return SimpleNamespace(model=resp.model, content=blocks, stop_reason=stop, usage=_usage(resp.usage))
+
+
+def _usage(u: Any) -> SimpleNamespace:
+    details = getattr(u, "prompt_tokens_details", None)
+    cached = (getattr(details, "cached_tokens", 0) or 0) if details else 0
+    return SimpleNamespace(input_tokens=(u.prompt_tokens or 0) - cached, output_tokens=u.completion_tokens or 0,
+                           cache_read_input_tokens=cached, cache_creation_input_tokens=0)
+
+
+def estimate_tokens(req: dict) -> int:
+    # Groq meters prompt tokens plus a small allowance, not max_completion_tokens.
+    chars = len(json.dumps(req["messages"])) + len(json.dumps(req.get("tools", [])))
+    return int(chars / 3.6) + 400
+
+
+def fit_context(messages: list[dict], budget_tokens: int) -> list[dict]:
+    """Elide old query results (keeping the newest two) until the prompt fits the budget."""
+    def size(ms):
+        return sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls", ""))) for m in ms) / 3.2
+
+    if size(messages) <= budget_tokens:
+        return messages
+    ms = [dict(m) for m in messages]
+    tool_ix = [i for i, m in enumerate(ms) if m["role"] == "tool"]
+    for i in tool_ix[:-2]:
+        head = (ms[i]["content"] or "").split("\n", 1)[0]
+        ms[i]["content"] = head + " [rows elided to save context; re-run the query if you need them]"
+        if size(ms) <= budget_tokens:
+            break
+    return ms
+
+
+def strict_json_schema(model: type[BaseModel]) -> dict:
+    """Pydantic schema -> strict JSON schema: refs inlined, all fields required, no extras."""
+    raw = model.model_json_schema()
+    defs = raw.pop("$defs", {})
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [walk(x) for x in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            return walk(copy.deepcopy(defs[node["$ref"].split("/")[-1]]))
+        # drop schema metadata ("title", "default"), but never field names inside "properties"
+        out = {k: walk(v) for k, v in node.items() if k not in ("default", "title", "properties")}
+        if "properties" in node:
+            out["properties"] = {name: walk(sub) for name, sub in node["properties"].items()}
+            out["required"] = list(node["properties"])
+            out["additionalProperties"] = False
+        return out
+
+    return walk(raw)
+
+
+# --- the backend -----------------------------------------------------------------
+class GroqLLM(LLM):
+    def __init__(self, settings: Settings, tracer: Tracer, client: Any = None):
+        super().__init__(settings, tracer)
+        self._groq = client
+        self._limiters: dict[str, TokenRateLimiter] = {}
+
+    @property
+    def groq(self):
+        if self._groq is None:
+            from groq import AsyncGroq
+
+            self._groq = AsyncGroq(max_retries=4, timeout=120.0)
+        return self._groq
+
+    def _chat_request(self, kwargs: dict) -> dict:
+        model = kwargs["model"]
+        msgs = fit_context(to_openai_messages(kwargs["system"], kwargs["messages"]), self.settings.context_budget_tokens)
+        req: dict = {"model": model, "messages": msgs,
+                     "max_completion_tokens": min(kwargs["max_tokens"], self.settings.max_completion_tokens)}
+        effort = kwargs.get("output_config", {}).get("effort", "medium")
+        if model.startswith("openai/gpt-oss"):
+            req["reasoning_effort"] = effort if effort in ("low", "medium") else "high"
+        elif model.startswith("qwen/"):
+            req["reasoning_format"] = "hidden"
+        return req
+
+    async def _send(self, req: dict, agent_role: str):
+        import groq
+
+        limiter = self._limiters.setdefault(req["model"], TokenRateLimiter(int(self.settings.groq_tpm * 0.95)))
+        for attempt in range(3):
+            est = estimate_tokens(req)
+            slot, waited = await limiter.acquire(est)
+            if waited > 0.5:
+                self.tracer.event("rate_limit_wait", role=agent_role, model=req["model"],
+                                  waited_s=round(waited, 1), estimate=est)
+            try:
+                resp = await self.groq.chat.completions.create(**req)
+            except groq.BadRequestError as e:
+                limiter.settle(slot, estimate_tokens(req))
+                if "tool_use_failed" in str(e) and attempt < 2:
+                    self.tracer.event("retry", role=agent_role, reason="tool_use_failed")
+                    continue
+                raise
+            except groq.APIStatusError as e:
+                if e.status_code == 413:
+                    raise ModelStopped(f"request too large for the {req['model']} rate limit") from e
+                raise
+            limiter.settle(slot, resp.usage.total_tokens or 0)
+            return resp
+        raise ModelStopped("model kept producing malformed tool calls")
+
+    async def _create(self, role: str, kwargs: dict):
+        req = self._chat_request(kwargs)
+        if kwargs.get("tools"):
+            req["tools"] = to_openai_tools(kwargs["tools"])
+            req["tool_choice"] = "auto"
+        return from_openai_response(await self._send(req, role))
+
+    async def _parse(self, role: str, kwargs: dict):
+        output: type[BaseModel] = kwargs["output_format"]
+        req = self._chat_request(kwargs)
+        req["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": output.__name__, "strict": True, "schema": strict_json_schema(output)}}
+        inp = out = 0
+        parsed, resp = None, None
+        for attempt in range(2):
+            resp = await self._send(req, role)
+            inp += resp.usage.prompt_tokens or 0
+            out += resp.usage.completion_tokens or 0
+            text = resp.choices[0].message.content or ""
+            try:
+                parsed = output.model_validate_json(text)
+                break
+            except ValidationError as e:
+                self.tracer.event("retry", role=role, reason="invalid structured output", error=str(e)[:300])
+                req["messages"] = req["messages"] + [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": f"That JSON failed validation:\n{e}\nReply with corrected JSON only."}]
+        stop = "max_tokens" if resp.choices[0].finish_reason == "length" and parsed is None else "end_turn"
+        usage = SimpleNamespace(input_tokens=inp, output_tokens=out, cache_read_input_tokens=0,
+                                cache_creation_input_tokens=0)
+        return SimpleNamespace(model=resp.model, usage=usage, stop_reason=stop, parsed_output=parsed)

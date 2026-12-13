@@ -26,6 +26,8 @@ def _settings(args) -> Settings:
         overrides["db_path"] = Path(args.db)
     if getattr(args, "budget", None):
         overrides["max_cost_usd"] = args.budget
+    if getattr(args, "provider", None):
+        overrides["provider"] = args.provider
     return Settings.from_env(**overrides)
 
 
@@ -87,6 +89,8 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="insightforge", description="Multi-agent data analyst")
     p.add_argument("--db", help="SQLite database (default data/shop.db or $INSIGHTFORGE_DB)")
     p.add_argument("--budget", type=float, help="max USD per run (default 3.0 or $INSIGHTFORGE_MAX_COST_USD)")
+    p.add_argument("--provider", choices=["anthropic", "groq"],
+                   help="model provider (default $INSIGHTFORGE_PROVIDER; groq if only GROQ_API_KEY is set)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("data", help="generate the demo database")
@@ -116,6 +120,20 @@ def main(argv: list[str] | None = None) -> None:
         args.fn(args)
     except FileNotFoundError as e:
         sys.exit(str(e))
+    except Exception as e:  # provider errors (Groq) share Anthropic-like class names
+        if type(e).__module__.split(".")[0] != "groq":
+            raise_anthropic(e)
+        status = getattr(e, "status_code", None)
+        if status == 401:
+            sys.exit("Groq authentication failed: set GROQ_API_KEY.")
+        if status == 429:
+            sys.exit("Groq rate limit still exceeded after retries; lower --concurrency or INSIGHTFORGE_GROQ_TPM.")
+        sys.exit(f"Groq API error{f' {status}' if status else ''}: {e}")
+
+
+def raise_anthropic(e: Exception) -> None:
+    try:
+        raise e
     except anthropic.AuthenticationError:
         sys.exit("Anthropic authentication failed: run `ant auth login` or set ANTHROPIC_API_KEY.")
     except anthropic.PermissionDeniedError as e:

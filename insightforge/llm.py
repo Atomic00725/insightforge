@@ -107,3 +107,12 @@ class LLM:
 
     async def _parse(self, role: str, kwargs: dict):
         return await self.client.beta.messages.parse(**kwargs)
+
+
+def make_llm(settings: Settings, tracer: Tracer) -> LLM:
+    """Pick the backend for the configured provider. Agent code is the same for both."""
+    if settings.provider == "groq":
+        from .groq_llm import GroqLLM
+
+        return GroqLLM(settings, tracer)
+    return LLM(settings, tracer)

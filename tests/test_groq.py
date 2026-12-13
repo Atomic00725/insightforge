@@ -1,0 +1,115 @@
+"""Groq backend: format translation, context fitting, rate limiting, and a full loop with a fake client."""
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace as NS
+
+from insightforge.config import Settings
+from insightforge.groq_llm import (Block, GroqLLM, TokenRateLimiter, fit_context, from_openai_response,
+                                   strict_json_schema, to_openai_messages)
+from insightforge.orchestrator import analyze_baseline
+from insightforge.schemas import Report
+from insightforge.tracing import Tracer
+
+TOTAL_SQL = ("SELECT SUM(oi.quantity*oi.unit_price*(1-oi.discount_rate)) AS revenue FROM orders o "
+             "JOIN order_items oi USING(order_id) WHERE o.status='Delivered' AND o.order_date LIKE '2025-%'")
+
+
+def completion(content=None, tool_calls=(), finish="stop", model="openai/gpt-oss-120b"):
+    calls = [NS(id=i, function=NS(name=n, arguments=a)) for i, n, a in tool_calls]
+    return NS(model=model, choices=[NS(finish_reason=finish, message=NS(content=content, tool_calls=calls or None))],
+              usage=NS(prompt_tokens=900, completion_tokens=120, total_tokens=1020, prompt_tokens_details=None))
+
+
+def test_message_translation_round_trip():
+    msgs = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": [Block(type="text", text="let me check"),
+                                          Block(type="tool_use", id="c1", name="run_sql", input={"query": "SELECT 1"})]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "bad", "is_error": True},
+                                     {"type": "text", "text": "one turn left"}]},
+    ]
+    out = to_openai_messages([{"type": "text", "text": "SYS", "cache_control": {}}], msgs)
+    assert out[0] == {"role": "system", "content": "SYS"}
+    assert out[2]["tool_calls"][0]["function"] == {"name": "run_sql", "arguments": '{"query": "SELECT 1"}'}
+    assert out[3] == {"role": "tool", "tool_call_id": "c1", "content": "ERROR: bad"}
+    assert out[4] == {"role": "user", "content": "one turn left"}
+
+
+def test_response_translation():
+    r = from_openai_response(completion(tool_calls=[("c1", "run_sql", '{"query": "SELECT 1"}'), ("c2", "x", "{oops")],
+                                        finish="tool_calls"))
+    assert r.stop_reason == "tool_use"
+    assert r.content[0].input == {"query": "SELECT 1"} and r.content[1].input == {"_invalid_json": "{oops"}
+    assert r.usage.input_tokens == 900 and r.usage.output_tokens == 120
+    assert from_openai_response(completion("hi", finish="length")).stop_reason == "max_tokens"
+
+
+def test_fit_context_elides_old_results_only():
+    big = "Q1: 40 rows\n" + "x | y\n" * 2000
+    msgs = [{"role": "system", "content": "s"}] + [{"role": "tool", "tool_call_id": str(i), "content": big} for i in range(4)]
+    fitted = fit_context(msgs, budget_tokens=4000)
+    assert "elided" in fitted[1]["content"] and fitted[1]["content"].startswith("Q1: 40 rows")
+    assert fitted[-1]["content"] == big and fitted[-2]["content"] == big
+    assert msgs[1]["content"] == big  # original untouched
+
+
+def test_strict_schema_keeps_field_names():
+    s = strict_json_schema(Report)
+    assert "title" in s["properties"] and s["required"] == list(s["properties"])
+    assert s["additionalProperties"] is False and "$ref" not in json.dumps(s)
+    item = s["properties"]["key_findings"]["items"]
+    assert item["required"] == ["headline", "detail", "task_ids"] and item["additionalProperties"] is False
+
+
+def test_rate_limiter_waits_for_window():
+    async def go():
+        lim = TokenRateLimiter(100, window_s=0.3)
+        a, waited = await lim.acquire(80)
+        assert waited < 0.05
+        t0 = time.monotonic()
+        lim.settle(a, 90)
+        _, waited = await lim.acquire(50)
+        assert waited >= 0.25
+        return time.monotonic() - t0
+
+    assert asyncio.run(go()) >= 0.25
+
+
+def test_settings_pick_groq_models(monkeypatch):
+    monkeypatch.delenv("INSIGHTFORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "dummy")
+    s = Settings.from_env()
+    assert s.provider == "groq" and s.models["analyst"] == "openai/gpt-oss-120b"
+    assert s.models["verifier"].startswith("qwen/") and s.rows_shown_to_model == 20
+    assert Settings().models["analyst"] == "claude-opus-5-5"
+
+
+def test_full_tool_loop_through_groq_backend(settings):
+    settings = Settings(provider="groq", db_path=settings.db_path, runs_dir=settings.runs_dir)
+    requests = []
+
+    def submit(req):
+        tool_msg = req["messages"][-1]
+        assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "c1"
+        qid = tool_msg["content"].split(":")[0]
+        args = {"answer": "£1.74M", "answer_value": 1738983.4, "answer_label": None,
+                "key_numbers": [{"label": "rev", "value": 1738983.4, "unit": "GBP"}],
+                "evidence_query_ids": [qid], "chart": None, "assumptions": [], "confidence": "high"}
+        return completion(tool_calls=[("c2", "submit_answer", json.dumps(args))], finish="tool_calls")
+
+    script = [lambda req: completion(tool_calls=[("c1", "run_sql", json.dumps({"purpose": "t", "query": TOTAL_SQL}))],
+                                     finish="tool_calls"), submit]
+
+    async def create(**req):
+        requests.append(req)
+        return script.pop(0)(req)
+
+    fake = NS(chat=NS(completions=NS(create=create)))
+    llm = GroqLLM(settings, Tracer(), client=fake)
+    b = asyncio.run(analyze_baseline("What was net revenue in 2025?", settings, llm=llm))
+    assert b.finding.answer_value == 1738983.4
+    assert requests[0]["tools"][0]["function"]["name"] == "run_sql"
+    assert requests[0]["reasoning_effort"] == "high" and "fallbacks" not in requests[0]

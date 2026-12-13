@@ -32,6 +32,28 @@ PRICING = {
     "claude-sonnet-5": (2.00, 10.00, 2.50, 0.20),
 }
 
+# Groq: approximate on-demand list prices (USD per 1M tokens, input/output) so cost
+# estimates stay comparable. The free tier costs $0. Check groq.com/pricing.
+# The qwen price is an assumption based on Groq's earlier Qwen3 pricing.
+PRICING.update({
+    "openai/gpt-oss-120b": (0.15, 0.60, 0.15, 0.075),
+    "openai/gpt-oss-20b": (0.075, 0.30, 0.075, 0.0375),
+    "qwen/qwen3.8-27b": (0.29, 0.59, 0.29, 0.145),
+})
+
+PROVIDERS = ("anthropic", "groq")
+
+# Groq default routing. Each Groq model has its own free-tier rate limit, so spreading
+# roles over models raises throughput. The verifier deliberately runs on a different
+# model family from the analyst, so it doesn't share the analyst's blind spots.
+GROQ_DEFAULT_MODELS = {
+    "planner": "openai/gpt-oss-120b",
+    "analyst": "openai/gpt-oss-120b",
+    "verifier": "qwen/qwen3.8-27b",
+    "writer": "openai/gpt-oss-20b",
+    "baseline": "openai/gpt-oss-120b",
+}
+
 # Models that accept the server-side refusal fallback (`fallbacks: "default"`).
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -41,8 +63,18 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(f"INSIGHTFORGE_{name}", default)
 
 
+def _default_provider() -> str:
+    explicit = os.environ.get("INSIGHTFORGE_PROVIDER")
+    if explicit:
+        return explicit
+    if os.environ.get("GROQ_API_KEY") and not os.environ.get("ANTHROPIC_API_KEY"):
+        return "groq"
+    return "anthropic"
+
+
 @dataclass
 class Settings:
+    provider: str = "anthropic"
     db_path: Path = Path("data/shop.db")
     runs_dir: Path = Path("runs")
     models: dict[str, str] = field(default_factory=dict)
@@ -56,28 +88,43 @@ class Settings:
     rows_shown_to_model: int = 40
     query_timeout_s: float = 10.0
     use_refusal_fallbacks: bool = True
+    # Groq-specific limits
+    groq_tpm: int = 8000  # free-tier tokens per minute, per model
+    max_completion_tokens: int = 4096
+    context_budget_tokens: int = 5500
 
     def __post_init__(self) -> None:
+        if self.provider not in PROVIDERS:
+            raise ValueError(f"unknown provider {self.provider!r}; choose one of {PROVIDERS}")
         for role in ROLES:
-            self.models.setdefault(role, DEFAULT_MODEL)
+            self.models.setdefault(role, GROQ_DEFAULT_MODELS[role] if self.provider == "groq" else DEFAULT_MODEL)
             self.effort.setdefault(role, DEFAULT_EFFORT[role])
 
     @classmethod
     def from_env(cls, **overrides) -> "Settings":
-        base_model = _env("MODEL", DEFAULT_MODEL)
-        models = {r: _env(f"MODEL_{r.upper()}", base_model) for r in ROLES}
+        provider = overrides.pop("provider", None) or _default_provider()
+        defaults = GROQ_DEFAULT_MODELS if provider == "groq" else {r: DEFAULT_MODEL for r in ROLES}
+        base_model = os.environ.get("INSIGHTFORGE_MODEL")
+        models = {r: _env(f"MODEL_{r.upper()}", base_model or defaults[r]) for r in ROLES}
         effort = {r: _env(f"EFFORT_{r.upper()}", DEFAULT_EFFORT[r]) for r in ROLES}
         kwargs = dict(
+            provider=provider,
             db_path=Path(_env("DB", "data/shop.db")),
             runs_dir=Path(_env("RUNS_DIR", "runs")),
             models=models,
             effort=effort,
             max_cost_usd=float(_env("MAX_COST_USD", "3.0")),
             max_parallel_agents=int(_env("MAX_PARALLEL", "4")),
+            groq_tpm=int(_env("GROQ_TPM", "8000")),
         )
+        if provider == "groq":  # smaller result previews keep prompts under free-tier limits
+            kwargs["rows_shown_to_model"] = int(_env("ROWS_SHOWN", "20"))
         kwargs.update(overrides)
         return cls(**kwargs)
 
 
 def price_for(model: str) -> tuple[float, float, float, float]:
-    return PRICING.get(model, PRICING[DEFAULT_MODEL])
+    if model in PRICING:
+        return PRICING[model]
+    # An unlisted Claude model (e.g. a refusal fallback) is priced like the default; others as unknown.
+    return PRICING[DEFAULT_MODEL] if model.startswith("claude") else (0.0, 0.0, 0.0, 0.0)

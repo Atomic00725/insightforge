@@ -16,7 +16,7 @@ $ insightforge ask "Why did North region revenue fall in the second half of 2025
   ...
 ```
 
-Built directly on the Anthropic Python SDK. **No agent framework:** the agent loop, orchestration, verification and tracing are plain, readable Python (~1,900 lines including prompts, evals and CLI).
+**Two providers, one codebase:** Claude via the Anthropic SDK, or open models (GPT-OSS, Qwen) on **Groq's free tier**. **No agent framework:** the agent loop, orchestration, verification and tracing are plain, readable Python.
 
 ---
 
@@ -69,9 +69,17 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
+Pick a provider:
+
 ```bash
-ant auth login   # or: export ANTHROPIC_API_KEY=...
+export GROQ_API_KEY=...          # free: console.groq.com -> API Keys (open models)
 ```
+
+```bash
+ant auth login                   # or export ANTHROPIC_API_KEY=... (Claude)
+```
+
+With only `GROQ_API_KEY` set, InsightForge uses Groq automatically; otherwise pass `--provider groq|anthropic` or set `INSIGHTFORGE_PROVIDER`.
 
 ```bash
 insightforge data        # build the demo database (deterministic, ~0.5s)
@@ -138,7 +146,8 @@ insightforge/
     loop.py         the manual agent loop (terminal submit tool, reminders, turn limit)
     planner.py analyst.py verifier.py writer.py baseline.py
     prompts.py      system prompts (byte-stable for prompt caching)
-  llm.py            SDK wrapper: model/effort per role, caching, fallbacks, budget, tracing
+  llm.py            Anthropic backend: model/effort per role, caching, fallbacks, budget, tracing
+  groq_llm.py       Groq backend: format translation, rate limiter, context fitting, strict JSON
   tools.py          run_sql tool, query log, submit-tool validation
   db.py             read-only guarded SQLite + schema context for prompts
   grounding.py      numeric hallucination check
@@ -150,9 +159,21 @@ evals/questions.json
 tests/              offline tests with a scripted fake model
 ```
 
+## Providers
+
+| | Anthropic (Claude) | Groq (open models, free tier) |
+|---|---|---|
+| Default models | `claude-opus-5-5` for every role | planner + analysts + baseline: `openai/gpt-oss-120b` · verifier: `qwen/qwen3.8-27b` · writer: `openai/gpt-oss-20b` |
+| Structured outputs | `messages.parse` with Pydantic | strict JSON-schema `response_format`, plus one validation-repair retry |
+| Extras | prompt caching, adaptive thinking + effort, refusal fallbacks | client-side per-model rate limiter, context fitting, retries for malformed tool calls |
+
+The agents work in one message format. `groq_llm.py` translates to and from OpenAI-style chat completions at the network boundary, so agent code is identical for both providers.
+
+On Groq, the verifier runs on a **different model family** (Qwen) from the analysts (GPT-OSS), so a second model checks each answer rather than the same model marking its own work. Spreading roles over models also multiplies throughput, because Groq's free-tier limits (8k tokens/minute) apply per model.
+
 ## Configuration
 
-All settings are environment variables (see `.env.example`): model per role (`INSIGHTFORGE_MODEL_ANALYST`, ...), effort per role, per-run budget (`INSIGHTFORGE_MAX_COST_USD`, default $3) and concurrency. The default model for every role is `claude-opus-5-5`.
+All settings are environment variables (see `.env.example`): provider, model per role (`INSIGHTFORGE_MODEL_ANALYST`, ...), effort per role, per-run budget (`INSIGHTFORGE_MAX_COST_USD`, default $3), concurrency and the Groq tokens-per-minute limit.
 
 ## Roadmap
 

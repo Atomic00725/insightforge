@@ -29,7 +29,7 @@ from .config import Settings
 from .context import RunContext
 from .db import Database
 from .grounding import GroundingReport, check_grounding
-from .llm import LLM, BudgetExceeded, ModelStopped
+from .llm import LLM, BudgetExceeded, ModelStopped, make_llm
 from .report import fallback_report, render_markdown
 from .schemas import Finding, Plan, Report, SubTask, TaskOutcome
 from .tracing import Tracer
@@ -57,7 +57,7 @@ def make_context(settings: Settings, run_dir: Path | None, llm: LLM | None = Non
                  on_event: Callable[[str], None] | None = None) -> RunContext:
     tracer = Tracer(run_dir / "trace.jsonl" if run_dir else None)
     if llm is None:
-        llm = LLM(settings, tracer)
+        llm = make_llm(settings, tracer)
     else:
         llm.tracer = tracer
     db = Database(settings.db_path, timeout_s=settings.query_timeout_s)
