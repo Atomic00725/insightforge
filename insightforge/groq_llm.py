@@ -46,10 +46,12 @@ class TokenRateLimiter:
             self.entries.popleft()
         return sum(t for _, t in self.entries)
 
-    async def acquire(self, tokens: int) -> tuple[list[float], float]:
-        """Wait until `tokens` fit in the window. Returns (entry, seconds waited)."""
+    async def acquire(self, tokens: int, on_wait=None) -> tuple[list[float], float]:
+        """Wait until `tokens` fit in the window. Returns (entry, seconds waited).
+        `on_wait(seconds)` is called once if the caller has to wait."""
         tokens = min(tokens, self.capacity)
         t0 = time.monotonic()
+        announced = False
         async with self.lock:  # FIFO: waiters queue behind the lock
             while True:
                 now = time.monotonic()
@@ -57,7 +59,11 @@ class TokenRateLimiter:
                     entry = [now, float(tokens)]
                     self.entries.append(entry)
                     return entry, now - t0
-                await asyncio.sleep(self.window_s - (now - self.entries[0][0]) + 0.05)
+                pause = self.window_s - (now - self.entries[0][0]) + 0.05
+                if on_wait and not announced:
+                    on_wait(pause)
+                    announced = True
+                await asyncio.sleep(pause)
 
     @staticmethod
     def settle(entry: list[float], actual_tokens: int) -> None:
@@ -218,7 +224,12 @@ class GroqLLM(LLM):
         limiter = self._limiters.setdefault(req["model"], TokenRateLimiter(int(self.settings.groq_tpm * 0.95)))
         for attempt in range(3):
             est = estimate_tokens(req)
-            slot, waited = await limiter.acquire(est)
+
+            def announce(seconds: float) -> None:
+                if seconds >= 3 and self.tracer.on_progress:
+                    self.tracer.on_progress(f"[{agent_role}] waiting ~{seconds:.0f}s for the {req['model']} rate limit")
+
+            slot, waited = await limiter.acquire(est, on_wait=announce)
             if waited > 0.5:
                 self.tracer.event("rate_limit_wait", role=agent_role, model=req["model"],
                                   waited_s=round(waited, 1), estimate=est)

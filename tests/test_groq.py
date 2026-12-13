@@ -70,8 +70,9 @@ def test_rate_limiter_waits_for_window():
         assert waited < 0.05
         t0 = time.monotonic()
         lim.settle(a, 90)
-        _, waited = await lim.acquire(50)
-        assert waited >= 0.25
+        announced = []
+        _, waited = await lim.acquire(50, on_wait=announced.append)
+        assert waited >= 0.25 and len(announced) == 1 and announced[0] > 0.2
         return time.monotonic() - t0
 
     assert asyncio.run(go()) >= 0.25

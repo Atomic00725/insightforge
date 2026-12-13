@@ -60,6 +60,7 @@ def make_context(settings: Settings, run_dir: Path | None, llm: LLM | None = Non
         llm = make_llm(settings, tracer)
     else:
         llm.tracer = tracer
+    tracer.on_progress = on_event
     db = Database(settings.db_path, timeout_s=settings.query_timeout_s)
     return RunContext(settings=settings, llm=llm, db=db, tracer=tracer, schema=db.schema_context(),
                       on_event=on_event or (lambda m: None))

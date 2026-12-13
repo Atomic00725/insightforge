@@ -32,6 +32,7 @@ class Tracer:
         self.cost_usd = 0.0
         self.tokens = defaultdict(int)
         self.calls_by_role: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        self.on_progress = None  # optional callback for user-facing progress lines
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("")
