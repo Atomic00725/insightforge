@@ -1,20 +1,34 @@
 # InsightForge
 
-**A multi-agent AI data analyst.** Ask a business question in plain English. A team of Claude agents plans the analysis, writes and runs SQL against a real database, has each result re-checked by an independent reviewer agent, and produces an executive report with charts. Every number in the report can be traced back to a query.
+**A multi-agent AI data analyst.** Ask a business question in plain English. A team of LLM agents (Claude, or open models on Groq) plans the analysis, writes and runs SQL against a real database, has each result re-checked by an independent reviewer agent, and produces an executive report with charts. Every number in the report can be traced back to a query.
 
-Illustrative progress output (yours will differ run to run):
+A real run on Groq's free tier (GPT-OSS-20B planner and analysts, Qwen3.8-27B reviewer and writer), with long lines trimmed:
 
 ```
-$ insightforge ask "Why did North region revenue fall in the second half of 2025 while other regions grew?"
+$ insightforge ask "Why did North region revenue in the second half of 2025 fall compared with the same period of 2024, while the other regions grew?"
   · planning
-  ·   T1: Compare monthly net revenue and order count for North vs. other regions, Jan 2024 - Dec 2025
-  ·   T2: Compare average shipping_days by region and month, 2024-2025
-  ·   T3: Compare Delivery Delay ticket volume and CSAT by region, 2024-2025
-  · [T1] analysing ...
+  ·   T1: What is the net revenue for the North region in the second half of 2025 … and how does it compare …
+  ·   T2: What is the return_rate for the North region in the second half of 2025 versus the second half of 2024 …
+  ·   T3: What is the average discount_rate per delivered order in the North region …
+  ·   T4: What is the average shipping_days for delivered orders in the North region …
+  · [analyst] waiting ~60s for the openai/gpt-oss-20b rate limit
+  · [T1] verified ✓
+  · [T3] verified ✓
   · [T2] verified ✓
-  · [T1] rejected: counts rows from order_items, not distinct orders -> revising
-  ...
+  · [T4] verified ✓
+  · writing report
+
+North region revenue fell in the second half of 2025 because of a sharp deterioration in shipping
+speed, while discounts and return rates did not drive the decline. …
+  2. Average shipping time for North region orders more than doubled, rising from 3.49 days in 2024
+     to 7.52 days in 2025 … approximately 4 days slower than the 3.51-day average of all other regions
+  3. Ruled out - discounting: the weighted-average discount rate actually decreased in North …
+  4. Ruled out - return rates: … remained 0.92 percentage points lower than the 7.0% average of all other regions
+
+4/4 sub-questions verified · 0 revision(s) · 22 queries · 37 model calls · $0.025 · 907.4s · grounding 27/28
 ```
+
+Every figure in that report matches an independent recomputation against the database. The one number the grounding check flagged (0.28) is a difference the writer worked out itself rather than taking from a query; the report marks it. The cost line is what the same tokens would cost at Groq's paid prices; the free tier charges nothing.
 
 **Two providers, one codebase:** Claude via the Anthropic SDK, or open models (GPT-OSS, Qwen) on **Groq's free tier**. **No agent framework:** the agent loop, orchestration, verification and tracing are plain, readable Python.
 
@@ -57,9 +71,11 @@ A rejected finding goes back to the analyst with the reviewer's issues for one r
 - **Defense in depth for model-written SQL.** The database is opened read-only, a static check allows exactly one `SELECT`/`WITH` statement, an SQLite authorizer denies writes, `ATTACH` and `PRAGMA` even inside CTEs, a progress handler kills runaway queries, and results are capped at a maximum row count.
 - **A semantic layer.** Metric definitions (net revenue, margin, return rate, AOV) live in one docs file that goes into every agent's prompt, so parallel agents don't each invent their own definition of "revenue".
 - **Cost and reliability controls.** A hard per-run USD budget is checked before every model call. If it runs out, the run degrades to a deterministic report instead of crashing. Prompt caching keeps system prompts byte-stable and caches the conversation tail in tool loops. Server-side refusal fallbacks are enabled. Each role has its own model and effort setting, and a `TaskGroup` cancels sibling agents on API errors.
+- **Honest about gaps.** The orchestrator, not the writer model, adds a caveat listing every sub-question that failed or was rejected. The writer may claim a cause only when a verified finding shows it, and must say "not established" otherwise.
+- **Runs on free open models too.** The Groq backend translates the agents' message format to OpenAI-style chat completions. It paces calls with a token bucket matched to Groq's metering, trims long tool transcripts to fit small context budgets, and puts the reviewer on a different model family (Qwen) from the analysts (GPT-OSS).
 - **Observability.** Every model call (tokens, cache hits, cost, latency, stop reason), SQL query, rejected submission and verdict is written to `trace.jsonl`.
 - **Evaluated, not just demoed.** An eval harness compares the multi-agent pipeline with a single-agent baseline (same model, same tools) on accuracy, cost and latency (see below).
-- **Tested offline.** 25 tests, including end-to-end pipeline tests against the real database with a scripted fake model (revision loop, ungrounded-evidence rejection, budget exhaustion, parallel fan-out). CI runs them with no API key.
+- **Tested offline.** 37 tests, including end-to-end pipeline tests against the real database with a scripted fake model (revision loop, ungrounded-evidence rejection, budget exhaustion, parallel fan-out). CI runs them with no API key.
 
 ## Quickstart
 
@@ -169,6 +185,12 @@ tests/              offline tests with a scripted fake model
 | Extras | prompt caching, adaptive thinking + effort, refusal fallbacks | client-side per-model rate limiter, context fitting, retries for malformed tool calls |
 
 The agents work in one message format. `groq_llm.py` translates to and from OpenAI-style chat completions at the network boundary, so agent code is identical for both providers.
+
+### Groq free tier in practice
+
+- Limits are per model: 8,000 tokens a minute, refilled continuously, and 200,000 tokens a day. The client-side limiter is a token bucket that matches Groq's metering, measured against its rate-limit headers, so runs pace themselves instead of failing. If a model's daily quota runs out, that role stops cleanly and the report lists what could not be established.
+- In measured runs, a four-part "why" question used 35-65k tokens on the analyst model and 20-50k on the reviewer model, so the free tier fits about three of them a day. Simple lookups use a fraction of that. The quota belongs to your Groq organization, so anything else using the same key draws from it too.
+- Expect minutes rather than seconds: on the free tier, rate-limit pacing dominates. To spread the load, point roles at different models (`INSIGHTFORGE_MODEL_ANALYST=openai/gpt-oss-20b`). Groq's paid Developer tier raises the limits; set `INSIGHTFORGE_GROQ_TPM` to match.
 
 On Groq, the verifier runs on a **different model family** (Qwen) from the analysts (GPT-OSS), so a second model checks each answer rather than the same model marking its own work. Spreading roles over models also multiplies throughput, because Groq's free-tier limits (8k tokens/minute) apply per model.
 
