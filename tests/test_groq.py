@@ -63,45 +63,44 @@ def test_strict_schema_keeps_field_names():
     assert item["required"] == ["headline", "detail", "task_ids"] and item["additionalProperties"] is False
 
 
-def test_rate_limiter_waits_for_window():
+def test_rate_limiter_waits_for_refill():
     async def go():
-        lim = TokenRateLimiter(100, window_s=0.3)
+        lim = TokenRateLimiter(100, window_s=1.0)  # refills 100 tokens/s
         a, waited = await lim.acquire(80)
         assert waited < 0.05
-        t0 = time.monotonic()
-        lim.settle(a, 90)
+        lim.settle(a, 90)  # used 10 more than reserved: ~10 left
         announced = []
         _, waited = await lim.acquire(50, on_wait=announced.append)
-        assert waited >= 0.25 and len(announced) == 1 and announced[0] > 0.2
-        return time.monotonic() - t0
+        return waited, announced
 
-    assert asyncio.run(go()) >= 0.25
+    waited, announced = asyncio.run(go())
+    assert 0.35 <= waited < 0.6  # needs ~40 more tokens at 100/s
+    assert len(announced) == 1 and 0.3 < announced[0] < 0.45
 
 
 def test_rate_limiter_admits_waiter_once_reservation_settles():
-    """A waiter must not sleep a whole window when an in-flight call settles below its estimate."""
+    """A waiter gets in as soon as an in-flight call settles below its estimate."""
     async def go():
-        lim = TokenRateLimiter(100, window_s=5.0, recheck_s=0.05)
-        a, _ = await lim.acquire(70)  # in-flight call, estimated high
+        lim = TokenRateLimiter(100, window_s=5.0, recheck_s=0.05)  # refills 20 tokens/s
+        a, _ = await lim.acquire(70)  # in-flight call, estimated high: 30 left
 
         async def call_returns():
             await asyncio.sleep(0.2)
-            lim.settle(a, 30)  # it actually used less
+            lim.settle(a, 30)  # it actually used less: 40 credited back
 
         asyncio.create_task(call_returns())
-        _, waited = await lim.acquire(60)
+        _, waited = await lim.acquire(60)  # refill alone would take 1.5s
         return waited
 
-    waited = asyncio.run(go())
-    assert 0.15 <= waited < 1.0
+    assert 0.15 <= asyncio.run(go()) < 0.6
 
 
-def test_rate_limiter_wait_counts_all_expiring_entries():
-    lim = TokenRateLimiter(100, window_s=60.0)
-    lim.entries.extend([[0.0, 40.0], [10.0, 40.0]])
-    # 80 used; 70 more needs 50 freed: the first entry (40) is not enough, the second is.
-    assert abs(lim._time_to_fit(20.0, 70) - (10.0 + 60.0 - 20.0 + 0.05)) < 1e-6
-    assert lim._time_to_fit(20.0, 20) == 0.0
+def test_rate_limiter_refill_matches_groq_measurement():
+    # Groq, 8,000 TPM: after 1,594 tokens it reported a full refill in 11.97s.
+    lim = TokenRateLimiter(8000)
+    lim.level, lim.updated = 8000 - 1594, 0.0
+    assert abs(lim._time_to_fit(0.0, 8000) - 11.955) < 0.01
+    assert lim._time_to_fit(0.0, 6000) == 0.0
 
 
 def test_settings_pick_groq_models(monkeypatch):

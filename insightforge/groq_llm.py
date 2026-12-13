@@ -34,41 +34,36 @@ from .tracing import Tracer
 
 # --- rate limiting -------------------------------------------------------------
 class TokenRateLimiter:
-    """Sliding 60s window over token usage. Reserve an estimate, then settle to actual usage."""
+    """Token bucket matching Groq's TPM metering: the allowance refills continuously at
+    tokens_per_minute / 60 per second (measured: after a 1,594-token call Groq reported
+    6,404 remaining and a full refill in 11.97s). Reserve an estimate, then settle to actual usage."""
 
     def __init__(self, tokens_per_minute: int, window_s: float = 60.0, recheck_s: float = 1.0):
-        self.capacity = tokens_per_minute
-        self.window_s = window_s
-        # A reservation shrinks to actual usage when its call returns, which can make room
-        # long before the oldest entry leaves the window, so waiters re-check this often.
+        self.capacity = float(tokens_per_minute)
+        self.rate = tokens_per_minute / window_s  # tokens per second
+        # A reservation is corrected to actual usage when its call returns, which can make room
+        # sooner than the refill alone, so waiters re-check this often.
         self.recheck_s = recheck_s
-        self.entries: deque[list[float]] = deque()  # [timestamp, tokens]
+        self.level = self.capacity
+        self.updated = time.monotonic()
         self.blocked_until = 0.0  # set when the server says "try again in Xs"
         self.lock = asyncio.Lock()
 
     def pause(self, seconds: float) -> None:
         self.blocked_until = max(self.blocked_until, time.monotonic() + seconds)
 
-    def _used(self, now: float) -> float:
-        while self.entries and now - self.entries[0][0] > self.window_s:
-            self.entries.popleft()
-        return sum(t for _, t in self.entries)
+    def _refill(self, now: float) -> None:
+        self.level = min(self.capacity, self.level + (now - self.updated) * self.rate)
+        self.updated = now
 
-    def _time_to_fit(self, now: float, tokens: int) -> float:
-        """Seconds until `tokens` fit if the current entries simply age out of the window."""
-        excess = self._used(now) + tokens - self.capacity
-        if excess <= 0:
-            return 0.0
-        for ts, used in self.entries:
-            excess -= used
-            if excess <= 0:
-                return ts + self.window_s - now + 0.05
-        return self.window_s
+    def _time_to_fit(self, now: float, tokens: float) -> float:
+        self._refill(now)
+        return max(0.0, (tokens - self.level) / self.rate)
 
     async def acquire(self, tokens: int, on_wait=None) -> tuple[list[float], float]:
-        """Wait until `tokens` fit in the window. Returns (entry, seconds waited).
+        """Wait until `tokens` are available. Returns (reservation, seconds waited).
         `on_wait(seconds)` is called once, with the expected wait, if the caller has to wait."""
-        tokens = min(tokens, self.capacity)
+        tokens = min(float(tokens), self.capacity)
         t0 = time.monotonic()
         announced = False
         async with self.lock:  # FIFO: waiters queue behind the lock
@@ -79,18 +74,19 @@ class TokenRateLimiter:
                 else:
                     pause = self._time_to_fit(now, tokens)
                     if pause <= 0:
-                        entry = [now, float(tokens)]
-                        self.entries.append(entry)
-                        return entry, now - t0
-                    step = min(pause, self.recheck_s)
+                        self.level -= tokens
+                        return [tokens], now - t0
+                    step = min(pause + 0.02, self.recheck_s)
                 if on_wait and not announced:
                     on_wait(pause)
                     announced = True
                 await asyncio.sleep(step)
 
-    @staticmethod
-    def settle(entry: list[float], actual_tokens: int) -> None:
-        entry[1] = float(actual_tokens)
+    def settle(self, reservation: list[float], actual_tokens: int) -> None:
+        """Correct a reservation to the tokens the call really used (may go below zero)."""
+        self._refill(time.monotonic())
+        self.level = min(self.capacity, self.level + reservation[0] - actual_tokens)
+        reservation[0] = float(actual_tokens)
 
 
 _WAIT_RE = re.compile(r"try again in ([0-9.hms]+)", re.I)
@@ -292,6 +288,7 @@ class GroqLLM(LLM):
             try:
                 resp = await self.groq.chat.completions.create(**req)
             except groq.RateLimitError as e:
+                limiter.settle(slot, 0)  # the rejected request used nothing; the pause below governs
                 wait = retry_after_seconds(e)
                 message = str(e)
                 self.tracer.event("rate_limited", role=agent_role, model=model, retry_in_s=round(wait, 1),
