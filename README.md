@@ -163,7 +163,8 @@ tests/              offline tests with a scripted fake model
 
 | | Anthropic (Claude) | Groq (open models, free tier) |
 |---|---|---|
-| Default models | `claude-opus-5-5` for every role | planner + analysts + baseline: `openai/gpt-oss-120b` · verifier: `qwen/qwen3.8-27b` · writer: `openai/gpt-oss-20b` |
+| Default models | `claude-opus-5-5` for every role | planner + analysts + baseline: `openai/gpt-oss-120b` · verifier + writer: `qwen/qwen3.8-27b` |
+| Default effort | high (writer medium) | medium for every role, to fit the daily token quota |
 | Structured outputs | `messages.parse` with Pydantic | strict JSON-schema `response_format`, plus one validation-repair retry |
 | Extras | prompt caching, adaptive thinking + effort, refusal fallbacks | client-side per-model rate limiter, context fitting, retries for malformed tool calls |
 

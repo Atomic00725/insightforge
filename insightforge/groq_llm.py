@@ -36,9 +36,12 @@ from .tracing import Tracer
 class TokenRateLimiter:
     """Sliding 60s window over token usage. Reserve an estimate, then settle to actual usage."""
 
-    def __init__(self, tokens_per_minute: int, window_s: float = 60.0):
+    def __init__(self, tokens_per_minute: int, window_s: float = 60.0, recheck_s: float = 1.0):
         self.capacity = tokens_per_minute
         self.window_s = window_s
+        # A reservation shrinks to actual usage when its call returns, which can make room
+        # long before the oldest entry leaves the window, so waiters re-check this often.
+        self.recheck_s = recheck_s
         self.entries: deque[list[float]] = deque()  # [timestamp, tokens]
         self.blocked_until = 0.0  # set when the server says "try again in Xs"
         self.lock = asyncio.Lock()
@@ -51,9 +54,20 @@ class TokenRateLimiter:
             self.entries.popleft()
         return sum(t for _, t in self.entries)
 
+    def _time_to_fit(self, now: float, tokens: int) -> float:
+        """Seconds until `tokens` fit if the current entries simply age out of the window."""
+        excess = self._used(now) + tokens - self.capacity
+        if excess <= 0:
+            return 0.0
+        for ts, used in self.entries:
+            excess -= used
+            if excess <= 0:
+                return ts + self.window_s - now + 0.05
+        return self.window_s
+
     async def acquire(self, tokens: int, on_wait=None) -> tuple[list[float], float]:
         """Wait until `tokens` fit in the window. Returns (entry, seconds waited).
-        `on_wait(seconds)` is called once if the caller has to wait."""
+        `on_wait(seconds)` is called once, with the expected wait, if the caller has to wait."""
         tokens = min(tokens, self.capacity)
         t0 = time.monotonic()
         announced = False
@@ -61,21 +75,18 @@ class TokenRateLimiter:
             while True:
                 now = time.monotonic()
                 if now < self.blocked_until:
-                    pause = self.blocked_until - now + 0.05
-                    if on_wait and not announced:
-                        on_wait(pause)
-                        announced = True
-                    await asyncio.sleep(pause)
-                    continue
-                if self._used(now) + tokens <= self.capacity:
-                    entry = [now, float(tokens)]
-                    self.entries.append(entry)
-                    return entry, now - t0
-                pause = self.window_s - (now - self.entries[0][0]) + 0.05
+                    pause = step = self.blocked_until - now + 0.05  # the server's own retry time
+                else:
+                    pause = self._time_to_fit(now, tokens)
+                    if pause <= 0:
+                        entry = [now, float(tokens)]
+                        self.entries.append(entry)
+                        return entry, now - t0
+                    step = min(pause, self.recheck_s)
                 if on_wait and not announced:
                     on_wait(pause)
                     announced = True
-                await asyncio.sleep(pause)
+                await asyncio.sleep(step)
 
     @staticmethod
     def settle(entry: list[float], actual_tokens: int) -> None:

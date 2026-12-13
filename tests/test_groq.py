@@ -78,6 +78,32 @@ def test_rate_limiter_waits_for_window():
     assert asyncio.run(go()) >= 0.25
 
 
+def test_rate_limiter_admits_waiter_once_reservation_settles():
+    """A waiter must not sleep a whole window when an in-flight call settles below its estimate."""
+    async def go():
+        lim = TokenRateLimiter(100, window_s=5.0, recheck_s=0.05)
+        a, _ = await lim.acquire(70)  # in-flight call, estimated high
+
+        async def call_returns():
+            await asyncio.sleep(0.2)
+            lim.settle(a, 30)  # it actually used less
+
+        asyncio.create_task(call_returns())
+        _, waited = await lim.acquire(60)
+        return waited
+
+    waited = asyncio.run(go())
+    assert 0.15 <= waited < 1.0
+
+
+def test_rate_limiter_wait_counts_all_expiring_entries():
+    lim = TokenRateLimiter(100, window_s=60.0)
+    lim.entries.extend([[0.0, 40.0], [10.0, 40.0]])
+    # 80 used; 70 more needs 50 freed: the first entry (40) is not enough, the second is.
+    assert abs(lim._time_to_fit(20.0, 70) - (10.0 + 60.0 - 20.0 + 0.05)) < 1e-6
+    assert lim._time_to_fit(20.0, 20) == 0.0
+
+
 def test_settings_pick_groq_models(monkeypatch):
     monkeypatch.delenv("INSIGHTFORGE_PROVIDER", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
