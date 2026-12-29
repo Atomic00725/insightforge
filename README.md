@@ -80,7 +80,7 @@ A rejected finding goes back to the analyst with the reviewer's issues for one r
 ## Quickstart
 
 ```bash
-git clone <your-repo-url> insightforge && cd insightforge
+git clone https://github.com/Atomic00725/insightforge.git && cd insightforge
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
